@@ -1,0 +1,20 @@
+# Use a lightweight official Python runtime as a parent image
+FROM python:3.10-slim
+
+# Set the working directory inside the container structure
+WORKDIR /code
+
+# Copy the requirements file into the container
+COPY ./requirements.txt /code/requirements.txt
+
+# Install the necessary system python library packages
+RUN pip install --no-cache-dir --upgrade -r /code/requirements.txt
+
+# Copy all your local script files into the container directory
+COPY . .
+
+# Expose the specific port Hugging Face assigns dynamically
+EXPOSE 7860
+
+# Execute both processes: Boot FastAPI server, sleep 3s, then start Streamlit
+CMD python server.py & sleep 3 && streamlit run app.py --server.port 7860 --server.address 0.0.0.0
