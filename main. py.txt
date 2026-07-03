@@ -1,0 +1,18 @@
+import subprocess
+import time
+import os
+
+if __name__ == "__main__":
+    print("--- 1. STARTING FASTAPI BACKEND ENGINE ---")
+    backend_process = subprocess.Popen(["python", "server.py"])
+    
+    time.sleep(3)
+    
+    print("--- 2. STARTING STREAMLIT USER INTERFACE ---")
+    port = os.environ.get("PORT", "7860")
+    
+    streamlit_process = subprocess.run([
+        "streamlit", "run", "app.py",
+        "--server.port", port,
+        "--server.address", "0.0.0.0"
+    ])

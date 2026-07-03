@@ -1,0 +1,53 @@
+import streamlit as st
+import requests
+import json
+import uuid
+
+st.set_page_config(page_title="Mini-ChatGPT", page_icon="🤖")
+st.title("🤖 Mini-ChatGPT Scratch Build")
+st.caption("Custom-aligned neural network streaming from a local PyTorch backend script.")
+
+BACKEND_URL = "http://127.0.0"
+
+if "session_id" not in st.session_state:
+    st.session_state.session_id = str(uuid.uuid4())
+
+if "messages" not in st.session_state:
+    st.session_state.messages = [
+        {"role": "assistant", "content": "Hello! I am your custom-aligned neural network engine. Ask me anything."}
+    ]
+
+for message in st.session_state.messages:
+    with st.chat_message(message["role"]):
+        st.markdown(message["content"])
+
+if user_prompt := st.chat_input("Type your message to the chatbot..."):
+    st.session_state.messages.append({"role": "user", "content": user_prompt})
+    with st.chat_message("user"):
+        st.markdown(user_prompt)
+
+    with st.chat_message("assistant"):
+        response_placeholder = st.empty()
+        full_assistant_response = ""
+        
+        payload = {"session_id": st.session_state.session_id, "message": user_prompt}
+        
+        try:
+            response = requests.post(BACKEND_URL, json=payload, stream=True, timeout=10)
+            if response.status_code == 200:
+                for line in response.iter_lines():
+                    if line:
+                        decoded_line = line.decode('utf-8')
+                        if decoded_line.startswith("data: "):
+                            token_content = decoded_line[6:]
+                            if token_content == "[DONE]": 
+                                break
+                            full_assistant_response += token_content
+                            response_placeholder.markdown(full_assistant_response + "▌")
+                response_placeholder.markdown(full_assistant_response)
+            else:
+                response_placeholder.markdown(f"⚠️ Backend Communication Error: HTTP {response.status_code}")
+        except requests.exceptions.RequestException:
+            response_placeholder.markdown("⚠️ Connectivity Error: Unable to bind to background execution layers.")
+
+        st.session_state.messages.append({"role": "assistant", "content": full_assistant_response})

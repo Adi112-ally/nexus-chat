@@ -1,0 +1,202 @@
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.data import Dataset, DataLoader
+from collections import Counter
+import math
+import asyncio
+import time
+from typing import List, Dict
+from fastapi import FastAPI
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
+
+app = FastAPI(title="ChatGPT-Clone Production API Core")
+
+VOCAB_SIZE = 150
+CONTEXT_LENGTH = 16
+D_MODEL = 64
+N_HEADS = 4
+N_LAYERS = 4
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+class SimpleBPETokenizer:
+    def __init__(self, vocab_size=150):
+        self.vocab_size = vocab_size
+        self.vocab = {0: "<pad>", 1: "<unk>"}
+        self.merges = {}
+    
+    def train(self, text):
+        unique_chars = sorted(list(set(text)))
+        for i, char in enumerate(unique_chars):
+            self.vocab[i + 2] = char
+        char_to_id = {v: k for k, v in self.vocab.items()}
+        ids = [char_to_id[char] for char in text]
+        
+        num_merges = self.vocab_size - len(self.vocab)
+        for _ in range(num_merges):
+            pairs = Counter(zip(ids[:-1], ids[1:]))
+            if not pairs: break
+            best_pair = max(pairs, key=pairs.get)
+            new_id = len(self.vocab)
+            self.vocab[new_id] = self.vocab[best_pair] + self.vocab[best_pair]
+            self.merges[best_pair] = new_id
+            
+            new_ids = []
+            idx = 0
+            while idx < len(ids):
+                if idx < len(ids) - 1 and (ids[idx], ids[idx+1]) == best_pair:
+                    new_ids.append(new_id)
+                    idx += 2
+                else:
+                    new_ids.append(ids[idx])
+                    idx += 1
+            ids = new_ids
+
+    def encode(self, text):
+        char_to_id = {v: k for k, v in self.vocab.items() if len(v) == 1}
+        ids = [char_to_id.get(char, 1) for char in text]
+        for pair, new_id in self.merges.items():
+            new_ids = []
+            idx = 0
+            while idx < len(ids):
+                if idx < len(ids) - 1 and (ids[idx], ids[idx+1]) == pair:
+                    new_ids.append(new_id)
+                    idx += 2
+                else:
+                    new_ids.append(ids[idx])
+                    idx += 1
+            ids = new_ids
+        return ids
+
+    def decode(self, ids):
+        return "".join([self.vocab.get(idx, "") for idx in ids])
+
+raw_corpus = [
+    "deep learning is a subset of machine learning based on artificial neural networks.",
+    "transformers use self-attention mechanisms to process sequence data efficiently.",
+    "to build a chatbot from scratch, you must first construct a robust data pipeline.",
+    "python is the primary language used for deep learning research and deployment.",
+    "the neural network learns weights by calculating cross-entropy loss functions.",
+    "User: How do transformers work?\n Assistant: They use self-attention mechanisms to process sequence data."
+]
+tokenizer = SimpleBPETokenizer(vocab_size=VOCAB_SIZE)
+tokenizer.train(" ".join(raw_corpus))
+
+class CausalMultiHeadAttention(nn.Module):
+    def __init__(self, d_model, n_heads, context_length):
+        super().__init__()
+        self.d_model, self.n_heads, self.head_dim = d_model, n_heads, d_model // n_heads
+        self.c_attn = nn.Linear(d_model, 3 * d_model)
+        self.c_proj = nn.Linear(d_model, d_model)
+        self.register_buffer("bias", torch.tril(torch.ones(context_length, context_length)).view(1, 1, context_length, context_length))
+
+    def forward(self, x):
+        B, T, C = x.size()
+        q, k, v = self.c_attn(x).split(self.d_model, dim=2)
+        q = q.view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
+        k = k.view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
+        v = v.view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
+        att_scores = (q @ k.transpose(-2, -1)) * (1.0 / math.sqrt(self.head_dim))
+        att_scores = att_scores.masked_fill(self.bias[:, :, :T, :T] == 0, float('-inf'))
+        out = F.softmax(att_scores, dim=-1) @ v
+        return self.c_proj(out.transpose(1, 2).contiguous().view(B, T, C))
+
+class FeedForward(nn.Module):
+    def __init__(self, d_model):
+        super().__init__()
+        self.net = nn.Sequential(nn.Linear(d_model, 4 * d_model), nn.GELU(), nn.Linear(4 * d_model, d_model))
+    def forward(self, x): return self.net(x)
+
+class TransformerBlock(nn.Module):
+    def __init__(self, d_model, n_heads, context_length):
+        super().__init__()
+        self.ln_1, self.attn = nn.LayerNorm(d_model), CausalMultiHeadAttention(d_model, n_heads, context_length)
+        self.ln_2, self.mlp = nn.LayerNorm(d_model), FeedForward(d_model)
+    def forward(self, x):
+        x = x + self.attn(self.ln_1(x))
+        x = x + self.mlp(self.ln_2(x))
+        return x
+
+class MiniChatGPT(nn.Module):
+    def __init__(self, vocab_size, d_model, n_heads, n_layers, context_length):
+        super().__init__()
+        self.context_length = context_length
+        self.token_emb = nn.Embedding(vocab_size, d_model)
+        self.pos_emb = nn.Embedding(context_length, d_model)
+        self.blocks = nn.ModuleList([TransformerBlock(d_model, n_heads, context_length) for _ in range(n_layers)])
+        self.ln_f = nn.LayerNorm(d_model)
+        self.lm_head = nn.Linear(d_model, vocab_size)
+
+    def forward(self, idx):
+        B, T = idx.size()
+        pos = torch.arange(0, T, dtype=torch.long, device=idx.device)
+        x = self.token_emb(idx) + self.pos_emb(pos)
+        for block in self.blocks: x = block(x)
+        return self.lm_head(self.ln_f(x))
+
+session_db: Dict[str, List[Dict[str, str]]] = {}
+
+class ChatRequest(BaseModel):
+    session_id: str
+    message: str
+
+def format_history_to_prompt(chat_history: List[Dict[str, str]]) -> str:
+    formatted_prompt = ""
+    for turn in chat_history:
+        formatted_prompt += f"{turn['role'].capitalize()}: {turn['content']}\n"
+    return formatted_prompt
+
+def generate_with_kv_cache_stream(model: MiniChatGPT, prompt: str, max_new_tokens=40):
+    model.eval()
+    input_ids = tokenizer.encode(prompt)
+    context_tensor = torch.tensor([input_ids], dtype=torch.long).to(device)
+    
+    if context_tensor.size(1) > CONTEXT_LENGTH - 1:
+        context_tensor = context_tensor[:, -(CONTEXT_LENGTH - 1):]
+
+    with torch.no_grad():
+        for _ in range(max_new_tokens):
+            logits = model(context_tensor)
+            next_token_logits = logits[:, -1, :]
+            next_token_id = torch.argmax(next_token_logits, dim=-1, keepdim=True)
+            token_string = tokenizer.decode([next_token_id.item()])
+            
+            if token_string == "\n" or token_string == "<pad>":
+                break
+                
+            yield token_string
+            context_tensor = torch.cat((context_tensor, next_token_id), dim=1)
+            if context_tensor.size(1) >= CONTEXT_LENGTH:
+                context_tensor = context_tensor[:, 1:]
+            time.sleep(0.04)
+
+@app.post("/v1/chat/completions")
+async def chat_completion(request: ChatRequest):
+    session_id = request.session_id
+    user_message = request.message
+
+    if session_id not in session_db:
+        session_db[session_id] = []
+        
+    session_db[session_id].append({"role": "user", "content": user_message})
+    full_history_prompt = format_history_to_prompt(session_db[session_id])
+    
+    global model
+    
+    async def token_streamer():
+        assistant_response_accumulator = ""
+        for token in generate_with_kv_cache_stream(model, full_history_prompt):
+            assistant_response_accumulator += token
+            yield f"data: {token}\n\n"
+            await asyncio.sleep(0.001)
+            
+        session_db[session_id].append({"role": "assistant", "content": assistant_response_accumulator.strip()})
+        yield "data: [DONE]\n\n"
+
+    return StreamingResponse(token_streamer(), media_type="text/event-stream")
+
+if __name__ == "__main__":
+    import uvicorn
+    model = MiniChatGPT(VOCAB_SIZE, D_MODEL, N_HEADS, N_LAYERS, CONTEXT_LENGTH).to(device)
+    uvicorn.run(app, host="127.0.0.1", port=8000)
